@@ -1,41 +1,128 @@
-import { put, get, head } from "@vercel/blob";
+import { put, list, del } from "@vercel/blob";
 import bcrypt from "bcrypt";
 
-function unauthorized(res) {
-  res.setHeader("WWW-Authenticate", 'Basic realm="Admin"');
-  res.status(401).json({ error: "Unauthorized" });
+const TOKEN = process.env.BLOB_READ_WRITE_TOKEN;
+const FILE_NAME = "menu.json";
+const BACKUP_PREFIX = "backups/";
+
+// --------------------
+// UTILS
+// --------------------
+async function fetchJSON(url) {
+  const res = await fetch(url, {
+    headers: {
+      Authorization: `Bearer ${TOKEN}`,
+      cache: "no-store",
+    },
+  });
+
+  if (!res.ok) throw new Error("Fetch failed");
+  return res.json();
 }
 
+async function fetchText(url) {
+  const res = await fetch(url, {
+    headers: {
+      Authorization: `Bearer ${TOKEN}`,
+    },
+  });
 
+  if (!res.ok) throw new Error("Fetch failed");
+  return res.text();
+}
+
+// --------------------
+// READ DATA
+// --------------------
 async function readData() {
   try {
-    const blob = await head("menu.json");
+    const { blobs } = await list();
+    const file = blobs.find((b) => b.pathname === FILE_NAME);
 
-    const response = await fetch(blob.url, {
-      headers: {
-        Authorization: `Bearer ${process.env.BLOB_READ_WRITE_TOKEN}`,
-      },
-    });
+    if (!file) return { menuSections: [] };
 
-    if (!response.ok) {
-      throw new Error("Unable to fetch blob");
-    }
-
-    return await response.json();
+    return await fetchJSON(file.url);
   } catch (e) {
-    console.error("READ DATA ERROR:", e);
+    console.error("READ ERROR:", e);
     return { menuSections: [] };
   }
 }
 
-async function writeData(data) {
-  await put("menu.json", JSON.stringify(data), {
-    access: "private",
-  });
+// --------------------
+// BACKUP
+// --------------------
+async function createBackup() {
+  try {
+    const { blobs } = await list();
+    const file = blobs.find((b) => b.pathname === FILE_NAME);
 
-  return true;
+    if (!file) return;
+
+    const content = await fetchText(file.url);
+
+    const timestamp = new Date()
+      .toISOString()
+      .replace(/[:.]/g, "-");
+
+    const backupName = `${BACKUP_PREFIX}menu-${timestamp}.json`;
+
+    await put(backupName, content, {
+      access: "private",
+      token: TOKEN,
+    });
+
+    await rotateBackups();
+  } catch (e) {
+    console.warn("BACKUP ERROR:", e.message);
+  }
 }
 
+// --------------------
+// ROTATE BACKUPS (max 5)
+// --------------------
+async function rotateBackups() {
+  try {
+    const { blobs } = await list({ prefix: BACKUP_PREFIX });
+
+    if (blobs.length <= 5) return;
+
+    const sorted = blobs.sort(
+      (a, b) => new Date(a.uploadedAt) - new Date(b.uploadedAt)
+    );
+
+    const toDelete = sorted.slice(0, blobs.length - 5);
+
+    await Promise.all(
+      toDelete.map((file) => del(file.url, { token: TOKEN }))
+    );
+  } catch (e) {
+    console.warn("ROTATE ERROR:", e.message);
+  }
+}
+
+// --------------------
+// WRITE DATA
+// --------------------
+async function writeData(data) {
+  try {
+    await createBackup();
+
+    await put(FILE_NAME, JSON.stringify(data), {
+      access: "private",
+      allowOverwrite: true,
+      token: TOKEN,
+    });
+
+    return true;
+  } catch (e) {
+    console.error("WRITE ERROR:", e);
+    throw e;
+  }
+}
+
+// --------------------
+// AUTH
+// --------------------
 async function checkAuth(req) {
   const header = req.headers.authorization;
   if (!header || !header.startsWith("Basic ")) return false;
@@ -45,7 +132,6 @@ async function checkAuth(req) {
       .toString()
       .split(":");
 
-    // 🔐 Plain auth
     if (
       process.env.ADMIN_USERNAME &&
       process.env.ADMIN_PASSWORD &&
@@ -55,7 +141,6 @@ async function checkAuth(req) {
       return true;
     }
 
-    // 🔐 bcrypt auth (recommended)
     if (
       process.env.ADMIN_USERNAME &&
       process.env.ADMIN_PASSWORD_HASH &&
@@ -65,35 +150,33 @@ async function checkAuth(req) {
     }
 
     return false;
-  } catch (e) {
+  } catch {
     return false;
   }
 }
 
+// --------------------
+// HANDLER
+// --------------------
 export default async function handler(req, res) {
-  if (!(await checkAuth(req))) return unauthorized(res);
+  if (!(await checkAuth(req))) {
+    res.setHeader("WWW-Authenticate", 'Basic realm="Admin"');
+    return res.status(401).json({ error: "Unauthorized" });
+  }
 
   try {
-    // GET → leggi menu
+    const data = await readData();
+
     if (req.method === "GET") {
-      const data = await readData();
       return res.status(200).json(data);
     }
 
-    // POST → aggiungi item
     if (req.method === "POST") {
       const { sectionId, item } = req.body;
 
-      if (!sectionId || !item) {
-        return res.status(400).json({ error: "Missing sectionId or item" });
-      }
-
-      const data = await readData();
       const section = data.menuSections.find((s) => s.id === sectionId);
-
-      if (!section) {
+      if (!section)
         return res.status(404).json({ error: "Section not found" });
-      }
 
       section.items.push(item);
       await writeData(data);
@@ -101,20 +184,12 @@ export default async function handler(req, res) {
       return res.status(200).json({ ok: true });
     }
 
-    // PUT → update item
     if (req.method === "PUT") {
       const { sectionId, index, item } = req.body;
 
-      if (typeof index !== "number" || !sectionId || !item) {
-        return res.status(400).json({ error: "Missing data" });
-      }
-
-      const data = await readData();
       const section = data.menuSections.find((s) => s.id === sectionId);
-
-      if (!section) {
+      if (!section)
         return res.status(404).json({ error: "Section not found" });
-      }
 
       section.items[index] = item;
       await writeData(data);
@@ -122,20 +197,12 @@ export default async function handler(req, res) {
       return res.status(200).json({ ok: true });
     }
 
-    // DELETE → elimina item
     if (req.method === "DELETE") {
       const { sectionId, index } = req.body;
 
-      if (typeof index !== "number" || !sectionId) {
-        return res.status(400).json({ error: "Missing data" });
-      }
-
-      const data = await readData();
       const section = data.menuSections.find((s) => s.id === sectionId);
-
-      if (!section) {
+      if (!section)
         return res.status(404).json({ error: "Section not found" });
-      }
 
       section.items.splice(index, 1);
       await writeData(data);
@@ -144,9 +211,11 @@ export default async function handler(req, res) {
     }
 
     res.setHeader("Allow", "GET, POST, PUT, DELETE");
-    return res.status(405).end("Method Not Allowed");
+    return res.status(405).end();
   } catch (err) {
-    console.error(err);
-    return res.status(500).json({ error: "Internal server error" });
+    console.error("API ERROR:", err);
+    return res
+      .status(500)
+      .json({ error: "Internal server error: " + err.message });
   }
 }
